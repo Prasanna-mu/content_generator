@@ -40,6 +40,7 @@ class UserInput(BaseModel):
     quiz_question_count: int = Field(default=5, ge=1, le=50, description="Quiz questions per lesson")
     quiz_difficulty: QuizDifficulty = Field(default=QuizDifficulty.INTERMEDIATE)
     question_bank_count: int = Field(default=10, ge=1, le=100, description="Question bank questions per lesson")
+    quiz_max_attempts: int = Field(default=3, ge=1, le=10, description="Maximum quiz generation attempts per lesson before proceeding with partial/empty quiz")
     web_search_needed: bool = Field(default=False, description="Whether to perform web search for content enrichment")
     subtopic_quality: SubtopicQualityConfig = Field(default_factory=SubtopicQualityConfig, description="Subtopic quality validation config")
 

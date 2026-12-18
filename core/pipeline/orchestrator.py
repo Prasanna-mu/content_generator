@@ -5,8 +5,9 @@ import json
 import shutil
 import re
 import tempfile
+import time
 from datetime import datetime
-from core.models.schemas import UserInput, Lesson, LessonOutput, GeneratedContent, Subtopic, PipelineConfig
+from core.models.schemas import UserInput, Lesson, LessonOutput, GeneratedContent, Subtopic, QuizQuestion, QuestionBankItem, PipelineConfig
 from core.llm.factory import LLMFactory
 from core.llm.base import BaseLLMProvider
 from core.planning.prompt_analyzer import PromptAnalyzer
@@ -1179,24 +1180,31 @@ class PipelineOrchestrator:
         # Final atomic save for content
         self._atomic_write_json(content_gen_file, content_gen_data)
         
-        # Now generate quiz and question bank for each lesson - PART OF THE TRANSACTION
-        # Track quiz generation status in content_generation.json
+        # Now generate quiz and question bank for each lesson.
+        # Track quiz generation status in content_generation.json.
+        #
+        # Resilience rule: quiz generation is retried up to the user-defined
+        # quiz_max_attempts. If it still fails after all attempts, whatever was
+        # produced (empty/partial) is saved and the pipeline PROCEEDS to the next
+        # step instead of aborting the whole stage.
         lesson_outputs = []
-        quiz_generation_failed = False
-        
+        quiz_degraded_lessons: List[str] = []
+
+        max_quiz_attempts = max(1, int(getattr(self.user_input, "quiz_max_attempts", 3) or 3))
+
         for i, lesson in enumerate(self.lessons):
             lesson_output = LessonOutput(
                 lesson=lesson,
                 generated_contents=lesson_contents[lesson.id],
-                quiz_questions=[],  # placeholder
+                quiz_questions=[],  # placeholder (populated below or left empty on total failure)
                 question_bank=[]    # placeholder
             )
             lesson_outputs.append(lesson_output)
-        
+
         for i, lesson in enumerate(self.lessons):
             # Find all entries for this lesson to update quiz status
             lesson_entries = [e for e in content_gen_data["subtopics"] if e["lesson_id"] == lesson.id]
-            
+
             # Check if quiz already completed (resume case)
             quiz_already_completed = all(e.get("quiz_status") == "completed" for e in lesson_entries)
             if quiz_already_completed:
@@ -1207,51 +1215,83 @@ class PipelineOrchestrator:
                 else:
                     # Need to regenerate quiz even if content is done
                     print(f"    Quiz missing for lesson {i+1}/{len(self.lessons)}: {lesson.title}, regenerating")
-            
-            # Mark lesson as quiz-generating
-            for entry in lesson_entries:
-                entry["quiz_status"] = "processing"
-                entry["quiz_generation_timestamp"] = datetime.utcnow().isoformat()
-            self._atomic_write_json(content_gen_file, content_gen_data)
-            
-            try:
-                quiz_questions = self.llm.generate_quiz(lesson, self.user_input)
-                question_bank = self.llm.generate_question_bank(lesson, self.user_input)
-                
+
+            quiz_questions: List[QuizQuestion] = []
+            question_bank: List[QuestionBankItem] = []
+            last_error: Optional[str] = None
+            quiz_succeeded = False
+
+            # Retry quiz + question bank generation up to the user-defined max attempts.
+            for attempt in range(1, max_quiz_attempts + 1):
+                try:
+                    # Mark lesson as quiz-generating for this attempt
+                    for entry in lesson_entries:
+                        entry["quiz_status"] = "processing"
+                        entry["quiz_generation_timestamp"] = datetime.utcnow().isoformat()
+                        entry["quiz_error"] = None
+                    self._atomic_write_json(content_gen_file, content_gen_data)
+
+                    quiz_questions = self.llm.generate_quiz(lesson, self.user_input)
+                    question_bank = self.llm.generate_question_bank(lesson, self.user_input)
+
+                    quiz_succeeded = True
+                    break
+
+                except Exception as e:
+                    last_error = str(e)
+                    print(f"    Quiz/question bank generation attempt {attempt}/{max_quiz_attempts} failed for '{lesson.title}': {e}")
+                    if attempt < max_quiz_attempts:
+                        # Brief backoff before retrying to avoid hammering a failing LLM
+                        time.sleep(0.5 * attempt)
+
+            if quiz_succeeded:
                 lesson_outputs[i].quiz_questions = quiz_questions
                 lesson_outputs[i].question_bank = question_bank
-                
+
                 # Mark all entries for this lesson as quiz-completed
                 for entry in lesson_entries:
                     entry["quiz_status"] = "completed"
                     entry["quiz_questions_count"] = len(quiz_questions)
                     entry["question_bank_count"] = len(question_bank)
                     entry["quiz_generation_timestamp"] = datetime.utcnow().isoformat()
-                
-                print(f"    Generated quiz and question bank for lesson {i+1}/{len(self.lessons)}: {lesson.title}")
-                
-            except Exception as e:
-                # Quiz generation failed - mark lesson entries as failed
+                    entry["quiz_error"] = None
+
+                print(f"    Generated quiz and question bank for lesson {i+1}/{len(self.lessons)}: {lesson.title} "
+                      f"({len(quiz_questions)} questions, {len(question_bank)} bank items)")
+            else:
+                # Exhausted all attempts: save whatever we have (empty/partial) and proceed.
+                # Do NOT fail the stage - continue to the next step with an empty quiz.
+                lesson_outputs[i].quiz_questions = quiz_questions  # empty list
+                lesson_outputs[i].question_bank = question_bank    # empty list
+
                 for entry in lesson_entries:
                     entry["quiz_status"] = "failed"
-                    entry["quiz_error"] = str(e)
+                    entry["quiz_questions_count"] = 0
+                    entry["question_bank_count"] = 0
                     entry["quiz_generation_timestamp"] = datetime.utcnow().isoformat()
-                
-                print(f"    Error generating quiz/question bank for {lesson.title}: {e}")
-                quiz_generation_failed = True
-            
+                    entry["quiz_error"] = last_error or "Quiz generation failed after max attempts"
+
+                quiz_degraded_lessons.append(lesson.title)
+                print(f"    WARNING: Quiz generation failed for '{lesson.title}' after {max_quiz_attempts} attempts "
+                      f"(last error: {last_error}). Proceeding with empty quiz.")
+
             # Atomic save after each lesson's quiz generation
             self._atomic_write_json(content_gen_file, content_gen_data)
-        
+
         total_chars = sum(
             c.actual_chars for lo in lesson_outputs for c in lo.generated_contents
         )
         print(f"    Generated {total_chars:,} characters of content")
-        
-        # If quiz generation failed for any lesson, fail the entire stage
-        if quiz_generation_failed:
-            raise RuntimeError("Quiz generation failed for one or more lessons. Check content_generation.json for details.")
-        
+
+        if quiz_degraded_lessons:
+            print(f"    WARNING: {len(quiz_degraded_lessons)} lesson(s) proceeded without quiz: "
+                  f"{', '.join(quiz_degraded_lessons)}")
+
+        # NOTE: Quiz generation failures are intentionally NOT raised here.
+        # A failed quiz must not abort the entire CONTENT_GENERATION stage and
+        # block OUTPUT_WRITING / DOCX export. The degraded lessons are recorded
+        # in content_generation.json and the pipeline continues.
+
         # Sync tasklist with completed content
         self._sync_tasklist_from_content_generation()
         

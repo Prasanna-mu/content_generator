@@ -53,6 +53,11 @@ def get_user_input() -> UserInput:
         min_val=1, max_val=100, default=10
     )
 
+    quiz_max_attempts = get_int_input(
+        "Max quiz generation attempts per lesson (1-10): ",
+        min_val=1, max_val=10, default=3
+    )
+
     web_search_needed = confirm("Enable web search for content enrichment? (y/n): ")
 
     user_input = UserInput(
@@ -64,6 +69,7 @@ def get_user_input() -> UserInput:
         quiz_question_count=quiz_question_count,
         quiz_difficulty=quiz_difficulty,
         question_bank_count=question_bank_count,
+        quiz_max_attempts=quiz_max_attempts,
         web_search_needed=web_search_needed
     )
 
